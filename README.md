@@ -1147,3 +1147,230 @@ export class FishInventory {
     );
   }
 }
+
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Pixel Dungeon Graphics and Shop</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#1d6fa5;
+ touch-action:none;user-select:none;-webkit-user-select:none}
+canvas{width:100%;height:100%;display:block;image-rendering:pixelated}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+/* ================= DATA ================= */
+const TYPES = ['sword','axe','spear','hammer'];
+const PREFIX = ['Wooden','Stone','Copper','Iron','Bronze','Steel','Silver','Jade',
+  'Ruby','Sapphire','Emerald','Frost','Flame','Storm','Shadow','Golden','Crystal',
+  'Ghost','Dragon','Phoenix','Ocean','Thunder','Abyss','Eclipse','Celestial',
+  'Titan','Soul','Infinity','Cosmic','Void'];
+
+// 120 weapons: 4 types x 30 tiers. Top 6 tiers of each type cost gems only.
+const WEAPONS = [];
+TYPES.forEach(type => PREFIX.forEach((p, i) => {
+  const coins = i < 24 ? Math.round(40 * Math.pow(1.24, i) / 10) * 10 : null;
+  const gems = i < 24 ? Math.max(1, Math.round(coins / 120)) : 20 + (i - 24) * 10;
+  WEAPONS.push({
+    id: WEAPONS.length, type, tier: i,
+    name: p + ' ' + type[0].toUpperCase() + type.slice(1),
+    color: 'hsl(' + (i * 12) + ',80%,65%)', coins, gems
+  });
+}));
+
+// 4 armors
+const ARMORS = [
+  {name:'Cloth Armor',  color:'#c9ced6', coins:0,     gems:0},
+  {name:'Chain Armor',  color:'#4aa8ff', coins:400,   gems:4},
+  {name:'Knight Armor', color:'#b56cff', coins:2500,  gems:25},
+  {name:'Dragon Armor', color:'#ffc738', coins:12000, gems:120}
+];
+ARMORS.forEach((a, i) => a.id = i);
+
+/* ================= SAVE / WALLET ================= */
+const Save = {coins:200, gems:5, ownW:{0:1}, ownA:{0:1}, eqW:0, eqA:0};
+try { Object.assign(Save, JSON.parse(localStorage.getItem('pdSave') || '{}')); } catch (e) {}
+function persist() { try { localStorage.setItem('pdSave', JSON.stringify(Save)); } catch (e) {} }
+
+/* ================= GRAPHICS ================= */
+const Gfx = {
+  t: 0,
+  rect(g,x,y,w,h,c){ g.fillStyle=c; g.fillRect(Math.round(x),Math.round(y),w,h); },
+  oval(g,x,y,rx,ry,c){ g.fillStyle=c; g.beginPath(); g.ellipse(x,y,rx,ry,0,0,7); g.fill(); },
+  text(g,s,x,y,c,align){
+    g.fillStyle=c||'#fff'; g.font='8px monospace'; g.textAlign=align||'left';
+    g.fillText(s,x,y); g.textAlign='left';
+  },
+  coin(g,x,y){ this.oval(g,x,y,4,4,'#ffc738'); this.rect(g,x-1,y-2,2,4,'#b8860b'); },
+  gem(g,x,y){ this.rect(g,x-3,y-2,6,4,'#ff7be5'); this.rect(g,x-1,y-4,2,8,'#ffb3f0'); },
+
+  water(g,w,h,t){
+    this.rect(g,0,0,w,h,'#1d6fa5');
+    for (let i=0;i<60;i++)
+      this.rect(g,(i*97+t*8)%w,(i*53)%h+Math.sin(t*2+i)*2,7,1,'#7cc6e8');
+  },
+
+  island(g,x,y,r,type,t){
+    const top={forest:'#5cbf4a',desert:'#e8d07a',snow:'#dfeef5',void:'#6b5a7a'}[type];
+    this.oval(g,x,y+12,r+4+Math.sin(t*2),r*.77+4,'#bfe8ff');
+    this.oval(g,x,y+9,r,r*.77,'#7a5232');
+    this.oval(g,x,y,r,r*.77,top);
+    for (let k=0;k<7;k++){
+      const px=x+Math.cos(k*2.4)*r*.7, py=y+Math.sin(k*2.4)*r*.5, s=Math.sin(t*2+k);
+      if (type==='forest'){ this.rect(g,px,py-6,2,7,'#5a3b22'); this.rect(g,px-4+s,py-13,10,8,'#2f7d46'); }
+      else if (type==='desert'){ this.rect(g,px,py-10,3,11,'#3f8f4f'); this.rect(g,px-3,py-7,9,2,'#3f8f4f'); }
+      else if (type==='snow'){ this.rect(g,px-4+s,py-6,10,4,'#3d6f6a'); this.rect(g,px-2+s,py-10,6,4,'#fff'); }
+      else { this.rect(g,px,py-8+s*3,4,8,'#c77dff'); }
+    }
+  },
+
+  bridge(g,x1,y1,x2,y2){
+    for (let i=0;i<=40;i++){
+      const k=i/40;
+      this.rect(g,x1+(x2-x1)*k-4,y1+(y2-y1)*k-9,8,18,i%2?'#8a5a32':'#a06c3e');
+    }
+  },
+
+  weapon(g,x,y,ang,wp){
+    g.save(); g.translate(x,y); g.rotate(ang);
+    this.rect(g,3,-1,wp.type==='spear'?18:9,2,'#6b4526');
+    if (wp.type==='sword'){ this.rect(g,8,-2,12,4,wp.color); this.rect(g,7,-4,2,8,'#444'); }
+    if (wp.type==='axe')   this.rect(g,10,-7,5,9,wp.color);
+    if (wp.type==='spear') this.rect(g,21,-2,6,4,wp.color);
+    if (wp.type==='hammer')this.rect(g,11,-5,7,10,wp.color);
+    if (wp.tier>=12) this.rect(g,12+Math.sin(this.t*4+wp.tier)*5,-1,2,2,'#fff');
+    g.restore();
+  },
+
+  // a = armor id 0-3, w = weapon id 0-119
+  hero(g,x,y,t,anim,a,w){
+    const c=ARMORS[a].color, wp=WEAPONS[w];
+    const step=anim==='walk'?Math.sin(t*12)*2:0;
+    const bob=anim==='idle'?Math.sin(t*3):0;
+    this.oval(g,x,y+8,7,3,'#0004');
+    if (anim==='dash') for (let i=1;i<4;i++)
+      this.rect(g,x-4-i*7,y-8,8,14,'rgba(255,255,255,'+(.4-i*.1)+')');
+    this.rect(g,x-4,y+3+step,3,5,'#222');
+    this.rect(g,x+1,y+3-step,3,5,'#222');
+    this.rect(g,x-5,y-4+bob,10,8,c);
+    if (a>=2){ this.rect(g,x-7,y-5+bob,3,4,c); this.rect(g,x+4,y-5+bob,3,4,c); }
+    this.rect(g,x-4,y-11+bob,8,7,'#f0c49a');
+    this.rect(g,x-5,y-13+bob,10,4,c);
+    this.rect(g,x+1,y-8+bob,2,2,'#000');
+    const top=y-13+bob;
+    if (a===1) this.rect(g,x-1,top-4,3,4,'#e8434f');
+    if (a===2){ this.rect(g,x-7,top-3,2,5,'#fff'); this.rect(g,x+5,top-3,2,5,'#fff'); }
+    if (a===3) for (const i of [-5,-1,3]) this.rect(g,x+i,top-3,2,3,'#ffe34d');
+    const swing=anim==='attack'?-1.6+((t*3)%1)*3:.6;
+    this.weapon(g,x,y+bob,swing,wp);
+    if (anim==='block') this.rect(g,x+6,y-7,4,13,'#9fd8ff');
+  },
+
+  enemy(g,x,y,t,warning){
+    const bob=Math.sin(t*6+x)*1.5;
+    this.oval(g,x,y+6,7,3,'#0004');
+    this.rect(g,x-6,y-7+bob,12,12,warning?'#ff3b3b':'#8b3fd1');
+    this.rect(g,x-4,y-4+bob,2,3,'#000');
+    this.rect(g,x+2,y-4+bob,2,3,'#000');
+    if (warning) this.rect(g,x-1,y-19,3,7,'#fff');
+  },
+
+  shopRect(W,H){ return {x:W/2-18,y:H-52,w:36,h:36}; },
+
+  shopIcon(g,W,H,t,pressed){
+    const r=this.shopRect(W,H), x=r.x, y=r.y+(pressed?2:0);
+    this.rect(g,x-2,y-2,r.w+4,r.h+4,'#000');
+    this.rect(g,x,y,r.w,r.h,'#2b2f4a');
+    this.rect(g,x,y,r.w,2,'#5a6196');
+    for (let i=0;i<6;i++) this.rect(g,x+3+i*5,y+4,5,6,i%2?'#fff':'#e8434f');
+    this.rect(g,x+3,y+10,30,2,'#8f2430');
+    this.rect(g,x+4,y+22,28,8,'#a06c3e');
+    this.rect(g,x+4,y+22,28,2,'#c98d52');
+    const b=Math.sin(t*4)*2;
+    this.oval(g,x+18,y+17+b,4,4,'#ffc738');
+    this.rect(g,x+17,y+15+b,2,4,'#b8860b');
+    this.text(g,'SHOP',x+18,H-7,'#fff','center');
+  }
+};
+
+/* ================= SHOP LOGIC ================= */
+const Shop = {open:false, tab:'weapons', page:0, toast:'', toastT:0, hits:[]};
+let pops = [], taps = 0;
+
+function hit(x,y,w,h,fn){ Shop.hits.push({x,y,w,h,fn}); }
+function say(m){ Shop.toast=m; Shop.toastT=2; }
+function fmt(n){ return n.toLocaleString('en-US'); }
+
+function earn(n,cur,x,y){
+  Save[cur]+=n; persist();
+  pops.push({s:'+'+n+(cur==='coins'?' coins':' gem'),x,y,life:1,c:cur==='coins'?'#ffc738':'#ff7be5'});
+}
+function buy(kind,item,cur){
+  const own=kind==='w'?Save.ownW:Save.ownA, price=item[cur];
+  if (price==null) return say('Not sold for '+cur);
+  if (Save[cur]<price) return say('Not enough '+cur);
+  Save[cur]-=price; own[item.id]=1;
+  if (kind==='w') Save.eqW=item.id; else Save.eqA=item.id;
+  persist(); say('Bought '+item.name);
+}
+function equip(kind,id){
+  if (kind==='w') Save.eqW=id; else Save.eqA=id;
+  persist();
+}
+
+/* ================= SHOP DRAWING ================= */
+function priceBtn(g,x,y,w,h,price,cur,fn){
+  const base=cur==='coins'?'#8a6a12':'#7a2a8a';
+  Gfx.rect(g,x,y,w,h,price==null?'#444':base);
+  if (price!=null && Save[cur]<price) Gfx.rect(g,x,y,w,h,'rgba(0,0,0,.45)');
+  if (cur==='coins') Gfx.coin(g,x+8,y+h/2); else Gfx.gem(g,x+8,y+h/2);
+  Gfx.text(g,price==null?'--':fmt(price),x+15,y+h/2+3,'#fff');
+  if (price!=null) hit(x,y,w,h,fn);
+}
+
+function drawRow(g,item,kind,x,y,w,h){
+  const own=(kind==='w'?Save.ownW:Save.ownA)[item.id];
+  const eq=(kind==='w'?Save.eqW:Save.eqA)===item.id;
+  Gfx.rect(g,x,y,w,h,eq?'#3b4a2e':'#2d325a');
+  if (kind==='w') Gfx.weapon(g,x+8,y+h/2+6,-0.7,item);
+  else Gfx.hero(g,x+16,y+h/2+2,0,'idle',item.id,Save.eqW);
+  Gfx.text(g,item.name,x+36,y+12,'#fff');
+  Gfx.text(g,kind==='w'?'Tier '+(item.tier+1):'Armor',x+36,y+23,'#9aa3d6');
+  const bw=58, bh=18, by=y+(h-bh)/2;
+  if (own){
+    Gfx.rect(g,x+w-bw-4,by,bw,bh,eq?'#555':'#4caf50');
+    Gfx.text(g,eq?'Equipped':'Equip',x+w-bw/2-4,by+12,'#fff','center');
+    if (!eq) hit(x+w-bw-4,by,bw,bh,()=>equip(kind,item.id));
+  } else {
+    priceBtn(g,x+w-bw-4,by,bw,bh,item.gems,'gems',()=>buy(kind,item,'gems'));
+    priceBtn(g,x+w-2*bw-8,by,bw,bh,item.coins,'coins',()=>buy(kind,item,'coins'));
+  }
+}
+
+function drawShop(g,W,H){
+  const px=16, py=14, pw=W-32, ph=H-84;
+  Gfx.rect(g,px-2,py-2,pw+4,ph+4,'#000');
+  Gfx.rect(g,px,py,pw,ph,'#232743');
+  Gfx.rect(g,px,py,pw,2,'#5a6196');
+  [['weapons','Weapons',px+8],['armor','Armor',px+70]].forEach(([id,label,tx])=>{
+    const on=Shop.tab===id;
+    Gfx.rect(g,tx,py+8,56,14,on?'#ffc738':'#3a4070');
+    Gfx.text(g,label,tx+28,py+18,on?'#000':'#fff','center');
+    hit(tx,py+8,56,14,()=>{Shop.tab=id;Shop.page=0;});
+  });
+  Gfx.rect(g,px+pw-22,py+8,14,14,'#e8434f');
+  Gfx.text(g,'X',px+pw-15,py+18,'#fff','center');
+  hit(px+pw-22,py+8,14,14,()=>{Shop.open=false;});
+
+  const kind=Shop.tab==='weapons'?'w':'a';
+  const list=kind==='w'?WEAPONS:ARMORS;
+  const rowH=34, per=Math.max(1,Math.floor((ph-50)/rowH));
+  const pages=Math.max(1,Math.ceil(list.length/per));
+  Shop.page=Math.min(Shop.page,pages-1);
+  list.slice(Shop.page*per,Shop.page*per+per).forEach((item,i)=>
+    drawRow(g,item,k
