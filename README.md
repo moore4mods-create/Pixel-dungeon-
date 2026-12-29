@@ -1,710 +1,952 @@
 # PixelDungeon
 
-// ============================================================================
-// Pixel Blade-style Dungeon Controls (Auto-Switching KBM / Gamepad / Touch)
-// Paste directly into a ```ts block in README.md or split into src/ files.
-// ============================================================================
 
-export type InputMode = 'keyboard' | 'gamepad' | 'touch';
-export type GameAction = 'attack' | 'dash' | 'block' | 'parry' | 'interact';
+/* =====================================================
+   PIXEL DUNGEON — COMPLETE EQUIPMENT & FISHING SYSTEM
 
-export interface Vector2 {
-  x: number;
-  y: number;
-}
+   120 weapons
+   60 full armor sets
+   60 rings
+   24 fish
+   6 fishing rods
+   5 fishing treasures
 
-export interface InputSnapshot {
-  mode: InputMode;
-  move: Vector2;
-  aim: Vector2;
-  actions: Record<GameAction, boolean>;
-  justPressed: Record<GameAction, boolean>;
-}
+   275 total items
+   T1–T5 equipment upgrades
 
-export type PromptMap = Record<GameAction, string>;
+   No animations, characters, monsters or maps.
+   ===================================================== */
 
-export const PROMPT_LABELS: Record<InputMode, PromptMap> = {
-  keyboard: {
-    attack: 'LMB / J',
-    dash: 'Space / Shift',
-    block: 'RMB / K',
-    parry: 'Q / F',
-    interact: 'E',
-  },
-  gamepad: {
-    attack: 'X / Square',
-    dash: 'A / Cross',
-    block: 'LB / L1',
-    parry: 'RB / R1',
-    interact: 'Y / Triangle',
-  },
-  touch: {
-    attack: 'ATK',
-    dash: 'DASH',
-    block: 'BLK',
-    parry: 'PRY',
-    interact: 'USE',
-  },
+// ================= RARITIES =================
+
+export const RARITIES = [
+  "common",
+  "uncommon",
+  "rare",
+  "epic",
+  "legendary",
+  "mythic"
+] as const;
+
+export type Rarity = typeof RARITIES[number];
+
+export const RARITY_COLORS = {
+  common: "#999999",
+  uncommon: "#55cc66",
+  rare: "#4488ff",
+  epic: "#aa55ff",
+  legendary: "#ffaa22",
+  mythic: "#ff3355"
 };
 
-export interface PlayerStats {
-  hp: number;
-  maxHp: number;
-  stamina: number;
-  maxStamina: number;
-  staminaRegenPerSec: number;
-}
-
-export type CombatState =
-  | 'idle'
-  | 'attacking'
-  | 'dashing'
-  | 'blocking'
-  | 'parrying'
-  | 'staggered';
-
-export interface CombatConfig {
-  comboWindowMs: number;
-  attackBufferMs: number;
-  dashDurationMs: number;
-  invulnDurationMs: number;
-  dashCooldownMs: number;
-  dashStaminaCost: number;
-  blockDamageReduction: number;
-  blockStaminaDrainPerSec: number;
-  parryWindowMs: number;
-  parryStaminaRefund: number;
-  hitstopMs: number;
-}
-
-export const DEFAULT_COMBAT_CONFIG: CombatConfig = {
-  comboWindowMs: 520,
-  attackBufferMs: 140,
-  dashDurationMs: 220,
-  invulnDurationMs: 180,
-  dashCooldownMs: 550,
-  dashStaminaCost: 25,
-  blockDamageReduction: 0.7,
-  blockStaminaDrainPerSec: 18,
-  parryWindowMs: 160,
-  parryStaminaRefund: 20,
-  hitstopMs: 45,
-};
-
-type ModeListener = (mode: InputMode, prompts: PromptMap) => void;
-
-function createActionRecord(value: boolean): Record<GameAction, boolean> {
-  return {
-    attack: value,
-    dash: value,
-    block: value,
-    parry: value,
-    interact: value,
-  };
-}
-
-export class InputManager {
-  private mode: InputMode = 'keyboard';
-  private listeners = new Set<ModeListener>();
-
-  private keysDown = new Set<string>();
-  private pointerPos: Vector2 = { x: 0, y: 0 };
-  private touchMove: Vector2 = { x: 0, y: 0 };
-  private touchActions = createActionRecord(false);
-
-  private prevHeld = createActionRecord(false);
-  private currentHeld = createActionRecord(false);
-  private justPressed = createActionRecord(false);
-
-  private touchOverlayEl: HTMLElement | null = null;
-  private promptEls = new Map<GameAction, HTMLElement>();
-
-  constructor(touchOverlaySelector = '[data-touch-controls]') {
-    if (typeof document !== 'undefined') {
-      this.touchOverlayEl = document.querySelector(touchOverlaySelector);
-      this.bindDomEvents();
-      this.syncTouchVisibility();
-    }
-  }
-
-  onModeChange(listener: ModeListener): () => void {
-    this.listeners.add(listener);
-    listener(this.mode, PROMPT_LABELS[this.mode]);
-    return () => this.listeners.delete(listener);
-  }
-
-  registerPromptElement(action: GameAction, el: HTMLElement): void {
-    this.promptEls.set(action, el);
-    el.textContent = PROMPT_LABELS[this.mode][action];
-  }
-
-  setTouchJoystick(vec: Vector2): void {
-    this.touchMove = { x: vec.x, y: vec.y };
-    if (Math.hypot(vec.x, vec.y) > 0.15) {
-      this.switchMode('touch');
-    }
-  }
-
-  setTouchAction(action: GameAction, pressed: boolean): void {
-    this.touchActions[action] = pressed;
-    if (pressed) {
-      this.switchMode('touch');
-    }
-  }
-
-  poll(): InputSnapshot {
-    const gamepad = this.readGamepad();
-    const move = this.computeMove(gamepad);
-    const aim = this.computeAim(gamepad, move);
-
-    const nextHeld = createActionRecord(false);
-    const actions: GameAction[] = ['attack', 'dash', 'block', 'parry', 'interact'];
-
-    for (const action of actions) {
-      const kbmActive = this.isKeyboardActionHeld(action);
-      const padActive = gamepad ? this.isGamepadActionHeld(gamepad, action) : false;
-      const touchActive = this.touchActions[action];
-
-      nextHeld[action] = kbmActive || padActive || touchActive;
-      this.justPressed[action] = nextHeld[action] && !this.prevHeld[action];
-    }
-
-    this.prevHeld = nextHeld;
-    this.currentHeld = { ...nextHeld };
-
-    return {
-      mode: this.mode,
-      move,
-      aim,
-      actions: this.currentHeld,
-      justPressed: { ...this.justPressed },
-    };
-  }
-
-  private switchMode(next: InputMode): void {
-    if (this.mode === next) return;
-    this.mode = next;
-    this.syncTouchVisibility();
-    this.syncPromptLabels();
-    const prompts = PROMPT_LABELS[this.mode];
-    for (const listener of this.listeners) {
-      listener(this.mode, prompts);
-    }
-  }
-
-  private syncTouchVisibility(): void {
-    if (!this.touchOverlayEl) return;
-    const showTouch = this.mode === 'touch';
-    this.touchOverlayEl.style.display = showTouch ? 'flex' : 'none';
-    this.touchOverlayEl.setAttribute('aria-hidden', String(!showTouch));
-  }
-
-  private syncPromptLabels(): void {
-    const prompts = PROMPT_LABELS[this.mode];
-    for (const [action, el] of this.promptEls.entries()) {
-      el.textContent = prompts[action];
-    }
-  }
-
-  private bindDomEvents(): void {
-    window.addEventListener('keydown', (e) => {
-      this.keysDown.add(e.code);
-      this.switchMode('keyboard');
-    });
-
-    window.addEventListener('keyup', (e) => {
-      this.keysDown.delete(e.code);
-    });
-
-    window.addEventListener('pointermove', (e) => {
-      if (e.pointerType === 'touch') {
-        this.switchMode('touch');
-      } else {
-        this.pointerPos = { x: e.clientX, y: e.clientY };
-        this.switchMode('keyboard');
-      }
-    });
-
-    window.addEventListener('pointerdown', (e) => {
-      if (e.pointerType === 'touch') {
-        this.switchMode('touch');
-      } else {
-        this.keysDown.add(`Mouse${e.button}`);
-        this.switchMode('keyboard');
-      }
-    });
-
-    window.addEventListener('pointerup', (e) => {
-      this.keysDown.delete(`Mouse${e.button}`);
-    });
-  }
-
-  private readGamepad(): Gamepad | null {
-    if (typeof navigator === 'undefined' || !navigator.getGamepads) return null;
-    const pads = navigator.getGamepads();
-    for (const pad of pads) {
-      if (!pad || !pad.connected) continue;
-      const stickMoved = pad.axes.some((v) => Math.abs(v) > 0.25);
-      const buttonPressed = pad.buttons.some((b) => b.pressed);
-      if (stickMoved || buttonPressed) {
-        this.switchMode('gamepad');
-        return pad;
-      }
-    }
-    return pads.find((p): p is Gamepad => Boolean(p && p.connected)) ?? null;
-  }
-
-  private computeMove(pad: Gamepad | null): Vector2 {
-    if (this.mode === 'touch') {
-      return this.normalize(this.touchMove);
-    }
-
-    let x = 0;
-    let y = 0;
-    if (this.keysDown.has('KeyA') || this.keysDown.has('ArrowLeft')) x -= 1;
-    if (this.keysDown.has('KeyD') || this.keysDown.has('ArrowRight')) x += 1;
-    if (this.keysDown.has('KeyW') || this.keysDown.has('ArrowUp')) y -= 1;
-    if (this.keysDown.has('KeyS') || this.keysDown.has('ArrowDown')) y += 1;
-
-    if (x !== 0 || y !== 0) {
-      return this.normalize({ x, y });
-    }
-
-    if (pad) {
-      const gx = Math.abs(pad.axes[0] ?? 0) > 0.2 ? pad.axes[0] : 0;
-      const gy = Math.abs(pad.axes[1] ?? 0) > 0.2 ? pad.axes[1] : 0;
-      return this.normalize({ x: gx, y: gy });
-    }
-
-    return { x: 0, y: 0 };
-  }
-
-  private computeAim(pad: Gamepad | null, move: Vector2): Vector2 {
-    if (this.mode === 'gamepad' && pad) {
-      const rx = pad.axes[2] ?? 0;
-      const ry = pad.axes[3] ?? 0;
-      if (Math.hypot(rx, ry) > 0.25) {
-        return this.normalize({ x: rx, y: ry });
-      }
-    }
-    if (this.mode === 'keyboard') {
-      return { ...this.pointerPos };
-    }
-    return Math.hypot(move.x, move.y) > 0 ? { ...move } : { x: 1, y: 0 };
-  }
-
-  private isKeyboardActionHeld(action: GameAction): boolean {
-    switch (action) {
-      case 'attack':
-        return this.keysDown.has('Mouse0') || this.keysDown.has('KeyJ');
-      case 'dash':
-        return this.keysDown.has('Space') || this.keysDown.has('ShiftLeft');
-      case 'block':
-        return this.keysDown.has('Mouse2') || this.keysDown.has('KeyK');
-      case 'parry':
-        return this.keysDown.has('KeyQ') || this.keysDown.has('KeyF');
-      case 'interact':
-        return this.keysDown.has('KeyE');
-    }
-  }
-
-  private isGamepadActionHeld(pad: Gamepad, action: GameAction): boolean {
-    switch (action) {
-      case 'attack':
-        return Boolean(pad.buttons[2]?.pressed || pad.buttons[7]?.pressed);
-      case 'dash':
-        return Boolean(pad.buttons[0]?.pressed || pad.buttons[5]?.pressed);
-      case 'block':
-        return Boolean(pad.buttons[4]?.pressed || pad.buttons[6]?.pressed);
-      case 'parry':
-        return Boolean(pad.buttons[5]?.pressed);
-      case 'interact':
-        return Boolean(pad.buttons[3]?.pressed);
-    }
-  }
-
-  private normalize(v: Vector2): Vector2 {
-    const len = Math.hypot(v.x, v.y);
-    if (len <= 1) return { x: v.x, y: v.y };
-    return { x: v.x / len, y: v.y / len };
-  }
-}
-
-export class CombatController {
-  private state: CombatState = 'idle';
-  private comboStep = 0;
-  private comboResetAtMs = 0;
-  private attackBufferedUntilMs = 0;
-
-  private stateEndsAtMs = 0;
-  private invulnUntilMs = 0;
-  private dashCooldownUntilMs = 0;
-  private parryWindowEndsAtMs = 0;
-  private hitstopUntilMs = 0;
-
-  constructor(
-    private stats: PlayerStats,
-    private config: CombatConfig = DEFAULT_COMBAT_CONFIG,
-  ) {}
-
-  getState(): CombatState {
-    return this.state;
-  }
-
-  getComboStep(): number {
-    return this.comboStep;
-  }
-
-  update(input: InputSnapshot, nowMs: number, dtSec: number): void {
-    if (nowMs < this.hitstopUntilMs) return;
-
-    if (this.state !== 'blocking' && this.state !== 'parrying') {
-      this.stats.stamina = Math.min(
-        this.stats.maxStamina,
-        this.stats.stamina + this.stats.staminaRegenPerSec * dtSec,
-      );
-    }
-
-    if (this.comboStep > 0 && nowMs > this.comboResetAtMs) {
-      this.comboStep = 0;
-    }
-
-    if (input.justPressed.attack) {
-      this.attackBufferedUntilMs = nowMs + this.config.attackBufferMs;
-    }
-
-    if (input.justPressed.dash && this.canDash(nowMs)) {
-      this.startDash(nowMs);
-      return;
-    }
-
-    if (input.justPressed.parry) {
-      this.startParry(nowMs);
-      return;
-    }
-
-    if (this.state !== 'idle' && this.state !== 'blocking' && nowMs >= this.stateEndsAtMs) {
-      this.state = 'idle';
-    }
-
-    if (input.actions.block && this.stats.stamina > 0 && this.state === 'idle') {
-      this.state = 'blocking';
-      this.stats.stamina = Math.max(
-        0,
-        this.stats.stamina - this.config.blockStaminaDrainPerSec * dtSec,
-      );
-    } else if (this.state === 'blocking' && !input.actions.block) {
-      this.state = 'idle';
-    }
-
-    if (this.state === 'idle' && nowMs <= this.attackBufferedUntilMs) {
-      this.startComboAttack(nowMs);
-    }
-  }
-
-  applyIncomingDamage(rawDamage: number, nowMs: number): {
-    damageTaken: number;
-    parried: boolean;
-    blocked: boolean;
-  } {
-    if (nowMs < this.invulnUntilMs) {
-      return { damageTaken: 0, parried: false, blocked: false };
-    }
-
-    const inParryWindow =
-      this.state === 'parrying' || nowMs <= this.parryWindowEndsAtMs;
-
-    if (inParryWindow) {
-      this.stats.stamina = Math.min(
-        this.stats.maxStamina,
-        this.stats.stamina + this.config.parryStaminaRefund,
-      );
-      this.hitstopUntilMs = nowMs + this.config.hitstopMs;
-      this.state = 'idle';
-      return { damageTaken: 0, parried: true, blocked: false };
-    }
-
-    if (this.state === 'blocking') {
-      const reduced = Math.max(0, rawDamage * (1 - this.config.blockDamageReduction));
-      this.stats.hp = Math.max(0, this.stats.hp - reduced);
-      return { damageTaken: reduced, parried: false, blocked: true };
-    }
-
-    this.stats.hp = Math.max(0, this.stats.hp - rawDamage);
-    return { damageTaken: rawDamage, parried: false, blocked: false };
-  }
-
-  private canDash(nowMs: number): boolean {
-    return (
-      nowMs >= this.dashCooldownUntilMs &&
-      this.stats.stamina >= this.config.dashStaminaCost &&
-      this.state !== 'staggered'
-    );
-  }
-
-  private startDash(nowMs: number): void {
-    this.stats.stamina -= this.config.dashStaminaCost;
-    this.state = 'dashing';
-    this.stateEndsAtMs = nowMs + this.config.dashDurationMs;
-    this.invulnUntilMs = nowMs + this.config.invulnDurationMs;
-    this.dashCooldownUntilMs = nowMs + this.config.dashCooldownMs;
-  }
-
-  private startParry(nowMs: number): void {
-    this.state = 'parrying';
-    this.parryWindowEndsAtMs = nowMs + this.config.parryWindowMs;
-    this.stateEndsAtMs = nowMs + this.config.parryWindowMs;
-  }
-
-  private startComboAttack(nowMs: number): void {
-    this.attackBufferedUntilMs = 0;
-    this.comboStep = (this.comboStep % 3) + 1;
-    this.comboResetAtMs = nowMs + this.config.comboWindowMs;
-    this.state = 'attacking';
-    this.stateEndsAtMs = nowMs + 260;
-    this.hitstopUntilMs = nowMs + this.config.hitstopMs;
-  }
-}
-
-
-
-/* =========================================================
-   PIXEL DUNGEON — RINGS & FISHING SYSTEM
-   No models, maps, animations or character controllers.
-   ========================================================= */
-
-export type Rarity =
-  | 'common'
-  | 'uncommon'
-  | 'rare'
-  | 'epic'
-  | 'legendary'
-  | 'mythic';
-
-export const RARITIES: Rarity[] = [
-  'common',
-  'uncommon',
-  'rare',
-  'epic',
-  'legendary',
-  'mythic',
+export const RARITY_WEIGHTS = [
+  55, 27, 12, 4.5, 1.3, 0.2
 ];
 
-export interface RingStats {
+export type Tier = 1 | 2 | 3 | 4 | 5;
+
+export const TIER_MULTIPLIERS = {
+  1: 1,
+  2: 1.25,
+  3: 1.5,
+  4: 1.75,
+  5: 2
+};
+
+// ================= ITEM TYPES =================
+
+export type ItemType =
+  | "weapon"
+  | "armor"
+  | "ring"
+  | "fish"
+  | "rod"
+  | "treasure";
+
+export interface Stats {
   damage: number;
   defense: number;
   health: number;
   stamina: number;
-  luck: number;
   speed: number;
+  luck: number;
   criticalChance: number;
+  criticalDamage: number;
   fishingLuck: number;
 }
 
-export interface Ring {
+export interface Item {
   id: string;
   name: string;
+  type: ItemType;
   rarity: Rarity;
-  tier: number;
-  stats: RingStats;
+  tier: Tier;
+  stats: Stats;
   sellPrice: number;
+  attackSpeed?: number;
+  attackRange?: number;
+  weaponType?: string;
+  fishingSpeed?: number;
+  requiredLevel?: number;
+  fishingXP?: number;
+  purchasePrice?: number;
 }
 
-const RING_NAMES: Record<Rarity, string[]> = {
-  common: [
-    'Copper Ring',
-    'Iron Ring',
-    'Stone Ring',
-    'Woodland Ring',
-    'Power Ring',
-    'Guard Ring',
-    'Swift Ring',
-    'Vital Ring',
-    'River Ring',
-    'Traveler Ring',
-  ],
-  uncommon: [
-    'Silver Ring',
-    'Emerald Ring',
-    'Hunter Ring',
-    'Oak Ring',
-    'Spirit Ring',
-    'Wind Ring',
-    'Fortune Ring',
-    'Guardian Ring',
-    'Ocean Ring',
-    'Moonstone Ring',
-  ],
-  rare: [
-    'Sapphire Ring',
-    'Ruby Ring',
-    'Frost Ring',
-    'Thunder Ring',
-    'Shiny Power Ring',
-    'Ghost Ring',
-    'Crystal Ring',
-    'Tidal Ring',
-    'Phantom Ring',
-    'Dragon Scale Ring',
-  ],
-  epic: [
-    'Shadow Ring',
-    'Inferno Ring',
-    'Storm Ring',
-    'Titan Ring',
-    'Amethyst Ring',
-    'Bloodstone Ring',
-    'Abyss Ring',
-    'Celestial Ring',
-    'Leviathan Ring',
-    'Eclipse Ring',
-  ],
-  legendary: [
-    'Golden King Ring',
-    'Phoenix Ring',
-    'Dragonheart Ring',
-    'Eternal Ring',
-    'Sunfire Ring',
-    'Ancient Ring',
-    'Soul Ring',
-    'Thunderlord Ring',
-    'Poseidon Ring',
-    'Infinity Ring',
-  ],
-  mythic: [
-    'Void Emperor Ring',
-    'Ring of Creation',
-    'Cosmic Ring',
-    'Ring of Eternity',
-    'Galaxy Ring',
-    'Divine Ring',
-    'Ring of Chaos',
-    'Reality Ring',
-    'Abyssal Ocean Ring',
-    'Ring of the Forgotten God',
-  ],
-};
-
-function emptyStats(): RingStats {
+export function emptyStats(): Stats {
   return {
     damage: 0,
     defense: 0,
     health: 0,
     stamina: 0,
-    luck: 0,
     speed: 0,
+    luck: 0,
     criticalChance: 0,
-    fishingLuck: 0,
+    criticalDamage: 0,
+    fishingLuck: 0
   };
 }
 
-const STAT_TYPES: (keyof RingStats)[] = [
-  'damage',
-  'defense',
-  'health',
-  'stamina',
-  'luck',
-  'speed',
-  'criticalChance',
-  'defense',
-  'fishingLuck',
-  'damage',
+const POWER = [10, 22, 45, 85, 150, 260];
+
+// ================= 120 WEAPONS =================
+
+const WEAPON_NAMES: string[][] = [
+  // COMMON
+  [
+    "Iron Sword",
+    "Wooden Club",
+    "Stone Axe",
+    "Rusty Dagger",
+    "Bronze Spear",
+    "Training Blade",
+    "Iron Hammer",
+    "Oak Staff",
+    "Copper Sword",
+    "Stone Scythe",
+    "Iron Katana",
+    "Wooden Wand",
+    "Bronze Mace",
+    "Hunter Bow",
+    "Iron Greatsword",
+    "Copper Daggers",
+    "Traveler Blade",
+    "Guard Halberd",
+    "Iron Saber",
+    "Broken Claymore"
+  ],
+
+  // UNCOMMON
+  [
+    "Steel Sword",
+    "Forest Axe",
+    "Shadow Daggers",
+    "Emerald Spear",
+    "Silver Hammer",
+    "Hunter Scythe",
+    "Wind Katana",
+    "Oakheart Staff",
+    "Jade Wand",
+    "Steel Greatsword",
+    "Silver Saber",
+    "Venom Blade",
+    "River Trident",
+    "Guardian Mace",
+    "Storm Bow",
+    "Forest Halberd",
+    "Wolf Fang",
+    "Moon Blade",
+    "Spirit Claymore",
+    "Thorn Whip"
+  ],
+
+  // RARE
+  [
+    "Frost Scythe",
+    "Crystal Sword",
+    "Thunder Axe",
+    "Ghost Daggers",
+    "Ruby Spear",
+    "Glacier Hammer",
+    "Sapphire Katana",
+    "Tidal Staff",
+    "Crystal Wand",
+    "Ice Greatsword",
+    "Phantom Saber",
+    "Lightning Blade",
+    "Ocean Trident",
+    "Titan Mace",
+    "Frost Bow",
+    "Crystal Halberd",
+    "Dragon Fang",
+    "Lunar Blade",
+    "Spirit Claymore",
+    "Spectral Whip"
+  ],
+
+  // EPIC
+  [
+    "Ember Axe",
+    "Shadow Sword",
+    "Inferno Scythe",
+    "Phantom Daggers",
+    "Obsidian Spear",
+    "Titan Hammer",
+    "Storm Katana",
+    "Celestial Staff",
+    "Inferno Wand",
+    "Abyss Greatsword",
+    "Eclipse Saber",
+    "Soul Blade",
+    "Leviathan Trident",
+    "Obsidian Mace",
+    "Shadow Bow",
+    "Infernal Halberd",
+    "Demon Fang",
+    "Bloodmoon Blade",
+    "Nightfall Claymore",
+    "Abyssal Whip"
+  ],
+
+  // LEGENDARY
+  [
+    "Storm Blade",
+    "Golden Hand",
+    "Phoenix Scythe",
+    "Dragon Daggers",
+    "Solar Spear",
+    "Thunderlord Hammer",
+    "Divine Katana",
+    "Ancient Staff",
+    "Phoenix Wand",
+    "King Greatsword",
+    "Eternal Saber",
+    "Sunfire Blade",
+    "Poseidon Trident",
+    "Golden Mace",
+    "Celestial Bow",
+    "Royal Halberd",
+    "Dragonheart Fang",
+    "Heaven Blade",
+    "Emperor Claymore",
+    "Infinity Whip"
+  ],
+
+  // MYTHIC
+  [
+    "Void Hammer",
+    "Cosmic Sword",
+    "Reaper Scythe",
+    "Reality Daggers",
+    "Galaxy Spear",
+    "Worldbreaker Hammer",
+    "Infinity Katana",
+    "Creation Staff",
+    "Chaos Wand",
+    "Eternity Greatsword",
+    "Void Saber",
+    "Universal Blade",
+    "Abyssal Trident",
+    "Divine Mace",
+    "Nebula Bow",
+    "Cosmic Halberd",
+    "Ancient Dragon Fang",
+    "Singularity Blade",
+    "Forgotten Claymore",
+    "Reality Whip"
+  ]
 ];
 
-export const RINGS: Ring[] = RARITIES.flatMap(
-  (rarity, rarityIndex) =>
-    RING_NAMES[rarity].map((name, index) => {
-      const power = Math.round(
-        5 * Math.pow(1.75, rarityIndex)
+const WEAPON_CLASSES = [
+  { name: "sword", damage: 1, speed: 1.2, range: 2 },
+  { name: "daggers", damage: 0.7, speed: 2, range: 1.5 },
+  { name: "axe", damage: 1.5, speed: 0.7, range: 2.5 },
+  { name: "scythe", damage: 1.3, speed: 0.9, range: 3 },
+  { name: "spear", damage: 1.1, speed: 1, range: 4 },
+  { name: "hammer", damage: 1.8, speed: 0.5, range: 2.5 },
+  { name: "katana", damage: 1, speed: 1.5, range: 2.5 },
+  { name: "staff", damage: 1.2, speed: 0.8, range: 7 },
+  { name: "wand", damage: 0.8, speed: 1.7, range: 6 },
+  { name: "greatsword", damage: 1.6, speed: 0.6, range: 3 },
+  { name: "saber", damage: 1, speed: 1.4, range: 2 },
+  { name: "trident", damage: 1.3, speed: 0.9, range: 4 },
+  { name: "mace", damage: 1.4, speed: 0.8, range: 2 },
+  { name: "bow", damage: 0.9, speed: 1.1, range: 10 },
+  { name: "halberd", damage: 1.4, speed: 0.8, range: 4 },
+  { name: "whip", damage: 0.8, speed: 1.6, range: 5 },
+  { name: "club", damage: 1.2, speed: 0.8, range: 2 }
+];
+
+function getWeaponClass(name: string) {
+  const lower = name.toLowerCase();
+
+  const sorted = [...WEAPON_CLASSES].sort(
+    (a, b) => b.name.length - a.name.length
+  );
+
+  return sorted.find(w =>
+    lower.includes(w.name)
+  ) ?? WEAPON_CLASSES[0];
+}
+
+export const WEAPONS: Item[] = RARITIES.flatMap(
+  (rarity, r) =>
+    WEAPON_NAMES[r].map((name, i) => {
+      const weapon = getWeaponClass(name);
+      const stats = emptyStats();
+
+      stats.damage = Math.round(
+        POWER[r] * weapon.damage * (1 + i * 0.025)
       );
 
-      const stats = emptyStats();
-      const primary = STAT_TYPES[index];
-
-      stats[primary] =
-        primary === 'health' ? power * 5 :
-        primary === 'criticalChance' ? power * 0.3 :
-        primary === 'speed' ? power * 0.4 :
-        power;
-
-      if (rarityIndex >= 3) {
-        stats.stamina += Math.round(power / 2);
-      }
+      stats.criticalChance = 5 + r * 2;
+      stats.criticalDamage = 50 + r * 10;
 
       return {
-        id: `ring_${rarity}_${index + 1}`,
+        id: `weapon_${r}_${i}`,
         name,
+        type: "weapon",
         rarity,
         tier: 1,
         stats,
-        sellPrice: power * 15,
+        weaponType: weapon.name,
+        attackSpeed: weapon.speed,
+        attackRange: weapon.range,
+        sellPrice: POWER[r] * 15 + i * 5
       };
     })
 );
 
-// ================= RING UPGRADES =================
+// ================= 60 ARMOR SETS =================
+// Each complete armor set is ONE inventory item.
 
-export function upgradeRing(ring: Ring): Ring {
-  if (ring.tier >= 5) return ring;
+const ARMOR_NAMES: string[][] = [
+  [
+    "Iron Armor",
+    "Leather Armor",
+    "Traveler Armor",
+    "Bronze Armor",
+    "Stone Armor",
+    "Guard Armor",
+    "Scout Armor",
+    "Copper Armor",
+    "Knight Armor",
+    "Woodland Armor"
+  ],
+  [
+    "Steel Armor",
+    "Forest Armor",
+    "Hunter Armor",
+    "Silver Armor",
+    "Emerald Armor",
+    "Wolf Armor",
+    "Wind Armor",
+    "Guardian Armor",
+    "Spirit Armor",
+    "Jade Armor"
+  ],
+  [
+    "Crystal Armor",
+    "Frost Armor",
+    "Ghost Armor",
+    "Ruby Armor",
+    "Sapphire Armor",
+    "Thunder Armor",
+    "Glacier Armor",
+    "Phantom Armor",
+    "Tidal Armor",
+    "Dragon Scale Armor"
+  ],
+  [
+    "Shadow Armor",
+    "Inferno Armor",
+    "Titan Armor",
+    "Obsidian Armor",
+    "Eclipse Armor",
+    "Celestial Armor",
+    "Abyss Armor",
+    "Leviathan Armor",
+    "Storm Armor",
+    "Nightfall Armor"
+  ],
+  [
+    "Solar Armor",
+    "Golden King Armor",
+    "Phoenix Armor",
+    "Dragonheart Armor",
+    "Eternal Armor",
+    "Ancient Armor",
+    "Thunderlord Armor",
+    "Divine Armor",
+    "Royal Armor",
+    "Infinity Armor"
+  ],
+  [
+    "Void Armor",
+    "Cosmic Armor",
+    "Galaxy Armor",
+    "Reality Armor",
+    "Creation Armor",
+    "Chaos Armor",
+    "Eternity Armor",
+    "Singularity Armor",
+    "Forgotten Emperor Armor",
+    "Universal Guardian Armor"
+  ]
+];
 
-  const base = RINGS.find(r => r.id === ring.id);
+export const ARMOR: Item[] = RARITIES.flatMap(
+  (rarity, r) =>
+    ARMOR_NAMES[r].map((name, i) => {
+      const stats = emptyStats();
 
-  if (!base) {
-    throw new Error('Unknown ring');
+      stats.defense = Math.round(
+        POWER[r] * (1 + i * 0.05)
+      );
+
+      stats.health = POWER[r] * 3;
+      stats.stamina = POWER[r];
+
+      if (i % 3 === 0) {
+        stats.speed = r + 1;
+      }
+
+      if (r >= 3) {
+        stats.luck = r * 2;
+      }
+
+      return {
+        id: `armor_${r}_${i}`,
+        name,
+        type: "armor",
+        rarity,
+        tier: 1,
+        stats,
+        sellPrice: POWER[r] * 25 + i * 10
+      };
+    })
+);
+
+// ================= 60 RINGS =================
+
+const RING_NAMES: string[][] = [
+  [
+    "Copper Ring",
+    "Iron Ring",
+    "Stone Ring",
+    "Woodland Ring",
+    "Power Ring",
+    "Guard Ring",
+    "Swift Ring",
+    "Vital Ring",
+    "River Ring",
+    "Traveler Ring"
+  ],
+  [
+    "Silver Ring",
+    "Emerald Ring",
+    "Hunter Ring",
+    "Oak Ring",
+    "Spirit Ring",
+    "Wind Ring",
+    "Fortune Ring",
+    "Guardian Ring",
+    "Ocean Ring",
+    "Moonstone Ring"
+  ],
+  [
+    "Sapphire Ring",
+    "Ruby Ring",
+    "Frost Ring",
+    "Thunder Ring",
+    "Shiny Power Ring",
+    "Ghost Ring",
+    "Crystal Ring",
+    "Tidal Ring",
+    "Phantom Ring",
+    "Dragon Scale Ring"
+  ],
+  [
+    "Shadow Ring",
+    "Inferno Ring",
+    "Storm Ring",
+    "Titan Ring",
+    "Amethyst Ring",
+    "Bloodstone Ring",
+    "Abyss Ring",
+    "Celestial Ring",
+    "Leviathan Ring",
+    "Eclipse Ring"
+  ],
+  [
+    "Golden King Ring",
+    "Phoenix Ring",
+    "Dragonheart Ring",
+    "Eternal Ring",
+    "Sunfire Ring",
+    "Ancient Ring",
+    "Soul Ring",
+    "Thunderlord Ring",
+    "Poseidon Ring",
+    "Infinity Ring"
+  ],
+  [
+    "Void Emperor Ring",
+    "Ring of Creation",
+    "Cosmic Ring",
+    "Ring of Eternity",
+    "Galaxy Ring",
+    "Divine Ring",
+    "Ring of Chaos",
+    "Reality Ring",
+    "Abyssal Ocean Ring",
+    "Ring of the Forgotten God"
+  ]
+];
+
+const RING_STAT_TYPES: (keyof Stats)[] = [
+  "damage",
+  "defense",
+  "health",
+  "stamina",
+  "luck",
+  "speed",
+  "criticalChance",
+  "criticalDamage",
+  "fishingLuck",
+  "damage"
+];
+
+export const RINGS: Item[] = RARITIES.flatMap(
+  (rarity, r) =>
+    RING_NAMES[r].map((name, i) => {
+      const stats = emptyStats();
+      const power = Math.round(POWER[r] * 0.4);
+
+      let stat = RING_STAT_TYPES[i];
+
+      if (name.includes("Power")) stat = "damage";
+      if (name.includes("Guard")) stat = "defense";
+      if (name.includes("Swift")) stat = "speed";
+      if (name.includes("Vital")) stat = "health";
+
+      stats[stat] =
+        stat === "health" ? power * 4 :
+        stat === "speed" ? power * 0.15 :
+        stat === "criticalChance" ? power * 0.2 :
+        power;
+
+      if (r >= 3) {
+        stats.stamina += Math.round(power / 2);
+      }
+
+      return {
+        id: `ring_${r}_${i}`,
+        name,
+        type: "ring",
+        rarity,
+        tier: 1,
+        stats,
+        sellPrice: POWER[r] * 20
+      };
+    })
+);
+
+// ================= FISHING RODS =================
+
+const ROD_NAMES = [
+  "Wooden Rod",
+  "Iron Rod",
+  "Crystal Rod",
+  "Phantom Rod",
+  "Golden Rod",
+  "Cosmic Rod"
+];
+
+const ROD_LEVELS = [1, 5, 10, 20, 35, 50];
+const ROD_PRICES = [0, 500, 2500, 10000, 50000, 250000];
+const ROD_LUCK = [0, 10, 25, 45, 75, 120];
+const ROD_SPEED = [1, 1.2, 1.5, 1.8, 2.2, 3];
+
+export const FISHING_RODS: Item[] = RARITIES.map(
+  (rarity, r) => ({
+    id: `rod_${r}`,
+    name: ROD_NAMES[r],
+    type: "rod",
+    rarity,
+    tier: 1,
+    stats: {
+      ...emptyStats(),
+      fishingLuck: ROD_LUCK[r]
+    },
+    fishingSpeed: ROD_SPEED[r],
+    requiredLevel: ROD_LEVELS[r],
+    purchasePrice: ROD_PRICES[r],
+    sellPrice: Math.floor(ROD_PRICES[r] / 2)
+  })
+);
+
+// ================= 24 FISH =================
+
+const FISH_NAMES = [
+  ["Minnow", "Bluegill", "Carp", "Perch"],
+  ["Bass", "Trout", "Catfish", "Silver Salmon"],
+  ["Crystal Koi", "Icefin", "Golden Trout", "Thunder Eel"],
+  ["Ghost Fish", "Lavafin", "Shadow Shark", "Phantom Koi"],
+  ["Golden Leviathan", "Phoenix Fish", "Dragonfish", "Celestial Ray"],
+  ["Void Leviathan", "Cosmic Koi", "Galaxy Shark", "Ancient Serpent"]
+];
+
+const FISH_PRICES = [
+  10, 40, 150, 600, 2500, 15000
+];
+
+const FISH_XP = [
+  5, 15, 40, 100, 250, 1000
+];
+
+export const FISH: Item[] = RARITIES.flatMap(
+  (rarity, r) =>
+    FISH_NAMES[r].map((name, i) => ({
+      id: `fish_${r}_${i}`,
+      name,
+      type: "fish",
+      rarity,
+      tier: 1,
+      stats: emptyStats(),
+      sellPrice: FISH_PRICES[r],
+      fishingXP: FISH_XP[r]
+    }))
+);
+
+// ================= FISHING TREASURES =================
+
+const TREASURE_NAMES = [
+  "Lost Coin Pouch",
+  "Sunken Chest",
+  "Ancient Pearl",
+  "Golden Relic",
+  "Cosmic Pearl"
+];
+
+const TREASURE_VALUES = [
+  100, 500, 2000, 10000, 50000
+];
+
+export const TREASURES: Item[] = TREASURE_NAMES.map(
+  (name, i) => ({
+    id: `treasure_${i}`,
+    name,
+    type: "treasure",
+    rarity: RARITIES[i + 1],
+    tier: 1,
+    stats: emptyStats(),
+    sellPrice: TREASURE_VALUES[i]
+  })
+);
+
+// ================= COMPLETE CATALOG =================
+
+export const ALL_ITEMS: Item[] = [
+  ...WEAPONS,
+  ...ARMOR,
+  ...RINGS,
+  ...FISHING_RODS,
+  ...FISH,
+  ...TREASURES
+];
+
+export const ITEM_DATABASE = new Map(
+  ALL_ITEMS.map(item => [item.id, item])
+);
+
+export function cloneItem(item: Item): Item {
+  return {
+    ...item,
+    stats: { ...item.stats }
+  };
+}
+
+export function getItem(id: string): Item {
+  const item = ITEM_DATABASE.get(id);
+
+  if (!item) {
+    throw new Error(`Unknown item: ${id}`);
   }
 
-  const tier = ring.tier + 1;
-  const multiplier = 1 + (tier - 1) * 0.25;
-  const stats = emptyStats();
+  return cloneItem(item);
+}
 
-  for (const key of Object.keys(stats) as
-    (keyof RingStats)[]) {
-    stats[key] = Math.round(
+// ================= ITEM UPGRADES =================
+
+export function canUpgrade(item: Item): boolean {
+  return (
+    ["weapon", "armor", "ring"].includes(item.type)
+    && item.tier < 5
+  );
+}
+
+export function getUpgradeCost(item: Item): number {
+  if (!canUpgrade(item)) return 0;
+
+  const base = getItem(item.id);
+
+  return Math.round(
+    base.sellPrice * item.tier * 2
+  );
+}
+
+export function createTierItem(
+  id: string,
+  tier: Tier
+): Item {
+  const base = getItem(id);
+
+  if (
+    !["weapon", "armor", "ring"].includes(base.type)
+    && tier !== 1
+  ) {
+    throw new Error("Item cannot be upgraded");
+  }
+
+  const multiplier = TIER_MULTIPLIERS[tier];
+
+  for (const key of Object.keys(base.stats) as
+    (keyof Stats)[]) {
+    base.stats[key] = Math.round(
       base.stats[key] * multiplier * 100
     ) / 100;
   }
 
-  return {
-    ...base,
-    tier,
-    stats,
-    sellPrice: Math.round(
-      base.sellPrice * multiplier
-    ),
-  };
+  base.tier = tier;
+  base.sellPrice = Math.round(
+    base.sellPrice * multiplier
+  );
+
+  return base;
 }
 
-// ================= RING EQUIPMENT =================
+// ================= INVENTORY =================
 
-export class RingEquipment {
-  private slots: [Ring | null, Ring | null] = [
-    null,
-    null,
-  ];
+export interface InventoryEntry {
+  instanceId: string;
+  item: Item;
+  quantity: number;
+}
 
-  equip(ring: Ring, slot: 0 | 1): void {
-    this.slots[slot] = ring;
+export type EquipmentSlot =
+  | "weapon"
+  | "armor"
+  | "ring1"
+  | "ring2"
+  | "rod";
+
+export class Inventory {
+  private entries = new Map<string, InventoryEntry>();
+  private nextId = 1;
+
+  public gold = 0;
+  public capacity = 200;
+
+  public equipped: Record<
+    EquipmentSlot,
+    string | null
+  > = {
+    weapon: null,
+    armor: null,
+    ring1: null,
+    ring2: null,
+    rod: null
+  };
+
+  add(item: Item, quantity = 1): string | null {
+    if (
+      !Number.isInteger(quantity) ||
+      quantity <= 0
+    ) return null;
+
+    const stackable = [
+      "fish",
+      "treasure"
+    ].includes(item.type);
+
+    if (stackable) {
+      for (const entry of this.entries.values()) {
+        if (
+          entry.item.id === item.id &&
+          entry.item.tier === item.tier
+        ) {
+          entry.quantity += quantity;
+          return entry.instanceId;
+        }
+      }
+    }
+
+    if (!stackable && quantity !== 1) return null;
+
+    if (this.entries.size >= this.capacity) {
+      return null;
+    }
+
+    const instanceId = `item_${this.nextId++}`;
+
+    this.entries.set(instanceId, {
+      instanceId,
+      item: cloneItem(item),
+      quantity
+    });
+
+    return instanceId;
   }
 
-  unequip(slot: 0 | 1): Ring | null {
-    const ring = this.slots[slot];
-    this.slots[slot] = null;
-    return ring;
+  getItems(): InventoryEntry[] {
+    return [...this.entries.values()].map(
+      entry => ({
+        ...entry,
+        item: cloneItem(entry.item)
+      })
+    );
   }
 
-  getEquipped() {
-    return [...this.slots];
+  getEntry(id: string): InventoryEntry | null {
+    const entry = this.entries.get(id);
+
+    return entry
+      ? { ...entry, item: cloneItem(entry.item) }
+      : null;
   }
 
-  getTotalStats(): RingStats {
+  equip(
+    instanceId: string,
+    slot: EquipmentSlot
+  ): boolean {
+    const entry = this.entries.get(instanceId);
+
+    if (!entry) return false;
+
+    const requiredType =
+      slot === "ring1" || slot === "ring2"
+        ? "ring"
+        : slot;
+
+    if (entry.item.type !== requiredType) {
+      return false;
+    }
+
+    // One item cannot occupy multiple slots.
+    for (const key of Object.keys(this.equipped) as
+      EquipmentSlot[]) {
+      if (this.equipped[key] === instanceId) {
+        this.equipped[key] = null;
+      }
+    }
+
+    this.equipped[slot] = instanceId;
+    return true;
+  }
+
+  unequip(slot: EquipmentSlot): void {
+    this.equipped[slot] = null;
+  }
+
+  getEquippedItem(
+    slot: EquipmentSlot
+  ): Item | null {
+    const id = this.equipped[slot];
+
+    return id
+      ? this.getEntry(id)?.item ?? null
+      : null;
+  }
+
+  sell(instanceId: string, quantity = 1): number {
+    const entry = this.entries.get(instanceId);
+
+    if (!entry) return 0;
+
+    if (
+      !Number.isInteger(quantity) ||
+      quantity <= 0 ||
+      quantity > entry.quantity
+    ) return 0;
+
+    if (
+      Object.values(this.equipped).includes(instanceId)
+    ) return 0;
+
+    const value = entry.item.sellPrice * quantity;
+
+    entry.quantity -= quantity;
+    this.gold += value;
+
+    if (entry.quantity === 0) {
+      this.entries.delete(instanceId);
+    }
+
+    return value;
+  }
+
+  upgrade(instanceId: string): boolean {
+    const entry = this.entries.get(instanceId);
+
+    if (!entry || !canUpgrade(entry.item)) {
+      return false;
+    }
+
+    const cost = getUpgradeCost(entry.item);
+
+    if (this.gold < cost) return false;
+
+    const upgraded = createTierItem(
+      entry.item.id,
+      (entry.item.tier + 1) as Tier
+    );
+
+    this.gold -= cost;
+    entry.item = upgraded;
+
+    return true;
+  }
+
+  buyRod(rodId: string, fishingLevel: number): boolean {
+    const rod = getItem(rodId);
+
+    if (rod.type !== "rod") return false;
+
+    if (fishingLevel < (rod.requiredLevel ?? 1)) {
+      return false;
+    }
+
+    const cost = rod.purchasePrice ?? 0;
+
+    if (this.gold < cost) return false;
+
+    if (this.getItems().some(e => e.item.id === rodId)) {
+      return false;
+    }
+
+    const id = this.add(rod);
+
+    if (!id) return false;
+
+    this.gold -= cost;
+
+    return true;
+  }
+
+  getTotalStats(): Stats {
     const total = emptyStats();
 
-    for (const ring of this.slots) {
-      if (!ring) continue;
+    for (const slot of Object.keys(this.equipped) as
+      EquipmentSlot[]) {
+      if (slot === "rod") continue;
+
+      const item = this.getEquippedItem(slot);
+
+      if (!item) continue;
 
       for (const key of Object.keys(total) as
-        (keyof RingStats)[]) {
-        total[key] += ring.stats[key];
+        (keyof Stats)[]) {
+        total[key] += item.stats[key];
       }
     }
 
@@ -717,245 +959,118 @@ export class RingEquipment {
   }
 }
 
-// ================= FISHING RODS =================
+// ================= GAME COMBAT CALCULATIONS =================
 
-export interface FishingRod {
-  id: string;
-  name: string;
-  rarity: Rarity;
-  luck: number;
-  speed: number;
-  requiredLevel: number;
-  price: number;
+export function calculateDamage(
+  baseDamage: number,
+  stats: Stats
+) {
+  const critical =
+    Math.random() * 100 < stats.criticalChance;
+
+  let damage = baseDamage + stats.damage;
+
+  if (critical) {
+    damage *= 1 + stats.criticalDamage / 100;
+  }
+
+  return {
+    damage: Math.max(0, Math.round(damage)),
+    critical
+  };
 }
 
-export const FISHING_RODS: FishingRod[] = [
-  {
-    id: 'wood',
-    name: 'Wooden Rod',
-    rarity: 'common',
-    luck: 0,
-    speed: 1,
-    requiredLevel: 1,
-    price: 0,
-  },
-  {
-    id: 'iron',
-    name: 'Iron Rod',
-    rarity: 'uncommon',
-    luck: 10,
-    speed: 1.2,
-    requiredLevel: 5,
-    price: 500,
-  },
-  {
-    id: 'crystal',
-    name: 'Crystal Rod',
-    rarity: 'rare',
-    luck: 25,
-    speed: 1.5,
-    requiredLevel: 10,
-    price: 2500,
-  },
-  {
-    id: 'phantom',
-    name: 'Phantom Rod',
-    rarity: 'epic',
-    luck: 45,
-    speed: 1.8,
-    requiredLevel: 20,
-    price: 10000,
-  },
-  {
-    id: 'golden',
-    name: 'Golden Rod',
-    rarity: 'legendary',
-    luck: 75,
-    speed: 2.2,
-    requiredLevel: 35,
-    price: 50000,
-  },
-  {
-    id: 'cosmic',
-    name: 'Cosmic Rod',
-    rarity: 'mythic',
-    luck: 120,
-    speed: 3,
-    requiredLevel: 50,
-    price: 250000,
-  },
-];
+export function calculateDefense(
+  incomingDamage: number,
+  defense: number
+): number {
+  const reduction =
+    100 / (100 + Math.max(0, defense));
 
-// ================= FISH CATALOG =================
-
-export interface Fish {
-  id: string;
-  name: string;
-  rarity: Rarity;
-  price: number;
-  xp: number;
+  return Math.max(
+    0,
+    Math.round(incomingDamage * reduction)
+  );
 }
 
-const FISH_NAMES: string[][] = [
-  [
-    'Minnow',
-    'Bluegill',
-    'Carp',
-    'Perch',
-  ],
-  [
-    'Bass',
-    'Trout',
-    'Catfish',
-    'Silver Salmon',
-  ],
-  [
-    'Crystal Koi',
-    'Icefin',
-    'Golden Trout',
-    'Thunder Eel',
-  ],
-  [
-    'Ghost Fish',
-    'Lavafin',
-    'Shadow Shark',
-    'Phantom Koi',
-  ],
-  [
-    'Golden Leviathan',
-    'Phoenix Fish',
-    'Dragonfish',
-    'Celestial Ray',
-  ],
-  [
-    'Void Leviathan',
-    'Cosmic Koi',
-    'Galaxy Shark',
-    'Ancient Abyssal Serpent',
-  ],
-];
-
-const FISH_PRICES = [
-  10, 40, 150, 600, 2500, 15000,
-];
-
-const FISH_XP = [
-  5, 15, 40, 100, 250, 1000,
-];
-
-export const FISH: Fish[] = RARITIES.flatMap(
-  (rarity, index) =>
-    FISH_NAMES[index].map((name, i) => ({
-      id: `fish_${index}_${i}`,
-      name,
-      rarity,
-      price: FISH_PRICES[index],
-      xp: FISH_XP[index],
-    }))
-);
-
-// ================= FISHING TREASURE =================
-
-export const FISHING_TREASURES = [
-  {
-    id: 'lost_coin_pouch',
-    name: 'Lost Coin Pouch',
-    rarity: 'uncommon',
-    value: 100,
-  },
-  {
-    id: 'sunken_chest',
-    name: 'Sunken Chest',
-    rarity: 'rare',
-    value: 500,
-  },
-  {
-    id: 'ancient_pearl',
-    name: 'Ancient Pearl',
-    rarity: 'epic',
-    value: 2000,
-  },
-  {
-    id: 'golden_relic',
-    name: 'Golden Relic',
-    rarity: 'legendary',
-    value: 10000,
-  },
-  {
-    id: 'cosmic_pearl',
-    name: 'Cosmic Pearl',
-    rarity: 'mythic',
-    value: 50000,
-  },
-] as const;
-
-// ================= RARITY CALCULATION =================
+// ================= LOOT SYSTEM =================
 
 export function rollRarity(luck = 0): Rarity {
-  const weights = [
-    55, 27, 12, 4.5, 1.3, 0.2,
-  ];
-
   const safeLuck = Math.max(
     0,
     Math.min(200, luck)
   );
 
-  const adjusted = weights.map(
-    (weight, index) =>
-      weight * (1 + safeLuck * index / 200)
+  const weights = RARITY_WEIGHTS.map(
+    (weight, i) =>
+      weight * (1 + safeLuck * i / 200)
   );
 
-  const total = adjusted.reduce(
+  let roll = Math.random() * weights.reduce(
     (sum, weight) => sum + weight,
     0
   );
 
-  let roll = Math.random() * total;
-
-  for (let i = 0; i < adjusted.length; i++) {
-    roll -= adjusted[i];
+  for (let i = 0; i < weights.length; i++) {
+    roll -= weights[i];
 
     if (roll <= 0) return RARITIES[i];
   }
 
-  return 'common';
+  return "common";
 }
 
 function randomItem<T>(items: T[]): T {
+  if (!items.length) {
+    throw new Error("Empty loot pool");
+  }
+
   return items[
     Math.floor(Math.random() * items.length)
   ];
 }
 
-// ================= FISHING CONTROLLER =================
+export function generateDungeonLoot(
+  luck = 0,
+  count = 1
+): Item[] {
+  const loot: Item[] = [];
+
+  for (let i = 0; i < count; i++) {
+    const rarity = rollRarity(luck);
+
+    const pool = [
+      ...WEAPONS,
+      ...ARMOR,
+      ...RINGS
+    ].filter(item => item.rarity === rarity);
+
+    loot.push(cloneItem(randomItem(pool)));
+  }
+
+  return loot;
+}
+
+// ================= FISHING SYSTEM =================
 
 export type FishingState =
-  | 'idle'
-  | 'waiting'
-  | 'bite'
-  | 'caught'
-  | 'escaped';
-
-export type FishingReward =
-  | { type: 'fish'; item: Fish }
-  | { type: 'ring'; item: Ring }
-  | {
-      type: 'treasure';
-      item: typeof FISHING_TREASURES[number];
-    };
+  | "idle"
+  | "waiting"
+  | "bite"
+  | "caught"
+  | "escaped";
 
 export class FishingController {
-  private state: FishingState = 'idle';
-  private biteAt = 0;
-  private biteExpiresAt = 0;
-
   public level = 1;
   public xp = 0;
   public totalCaught = 0;
 
-  private rod = FISHING_RODS[0];
-  private bonusLuck = 0;
+  private state: FishingState = "idle";
+  private biteAt = 0;
+  private biteExpiresAt = 0;
+  private rod: Item = getItem("rod_0");
+
+  constructor(private inventory: Inventory) {}
 
   getState(): FishingState {
     return this.state;
@@ -965,118 +1080,133 @@ export class FishingController {
     return this.level * 100;
   }
 
-  equipRod(rod: FishingRod): boolean {
-    if (this.state === 'waiting' ||
-        this.state === 'bite') {
+  equipRod(instanceId: string): boolean {
+    if (
+      this.state === "waiting" ||
+      this.state === "bite"
+    ) return false;
+
+    const entry = this.inventory.getEntry(instanceId);
+
+    if (!entry || entry.item.type !== "rod") {
       return false;
     }
 
-    if (this.level < rod.requiredLevel) {
+    if (this.level < (entry.item.requiredLevel ?? 1)) {
       return false;
     }
 
-    this.rod = rod;
+    if (!this.inventory.equip(instanceId, "rod")) {
+      return false;
+    }
+
+    this.rod = entry.item;
     return true;
   }
 
-  setRingBonuses(stats: RingStats): void {
-    this.bonusLuck =
-      stats.luck + stats.fishingLuck;
-  }
+  cast(nowMs: number, nearWater: boolean): boolean {
+    if (!nearWater) return false;
 
-  cast(nowMs: number): boolean {
-    if (this.state === 'waiting' ||
-        this.state === 'bite') {
+    if (
+      this.state === "waiting" ||
+      this.state === "bite"
+    ) return false;
+
+    this.rod =
+      this.inventory.getEquippedItem("rod")
+      ?? getItem("rod_0");
+
+    if (this.level < (this.rod.requiredLevel ?? 1)) {
       return false;
     }
 
-    const waitTime =
-      (3000 + Math.random() * 7000) /
-      this.rod.speed;
+    const speed = this.rod.fishingSpeed ?? 1;
 
-    this.biteAt = nowMs + waitTime;
+    const wait =
+      (3000 + Math.random() * 7000) / speed;
+
+    this.biteAt = nowMs + wait;
     this.biteExpiresAt = this.biteAt + 2000;
-    this.state = 'waiting';
 
+    this.state = "waiting";
     return true;
   }
 
   update(nowMs: number): void {
-    if (this.state === 'waiting' &&
-        nowMs >= this.biteAt) {
-      this.state = 'bite';
+    if (
+      this.state === "waiting" &&
+      nowMs >= this.biteAt
+    ) {
+      this.state = "bite";
     }
 
-    if (this.state === 'bite' &&
-        nowMs > this.biteExpiresAt) {
-      this.state = 'escaped';
+    if (
+      this.state === "bite" &&
+      nowMs > this.biteExpiresAt
+    ) {
+      this.state = "escaped";
     }
   }
 
-  reel(nowMs: number): FishingReward | null {
+  reel(nowMs: number): Item | null {
     this.update(nowMs);
 
-    if (this.state !== 'bite') {
-      this.state = 'escaped';
+    if (this.state !== "bite") {
+      if (this.state === "waiting") {
+        this.state = "escaped";
+      }
+
       return null;
     }
 
-    this.state = 'caught';
-    this.totalCaught++;
+    const stats = this.inventory.getTotalStats();
 
     const luck =
-      this.rod.luck +
-      this.bonusLuck +
+      stats.luck +
+      stats.fishingLuck +
+      this.rod.stats.fishingLuck +
       this.level * 0.5;
 
     const rarity = rollRarity(luck);
     const rewardRoll = Math.random();
 
-    // 5% chance to find a ring.
+    let reward: Item;
+
+    // 5% ring, 10% treasure, 85% fish.
+    // Rewards use in-game items only.
+
     if (rewardRoll < 0.05) {
-      const ring = randomItem(
-        RINGS.filter(r => r.rarity === rarity)
+      reward = randomItem(
+        RINGS.filter(item => item.rarity === rarity)
       );
-
-      this.addXP(50);
-
-      return {
-        type: 'ring',
-        item: {
-          ...ring,
-          stats: { ...ring.stats },
-        },
-      };
+    } else if (rewardRoll < 0.15) {
+      reward = TREASURES.find(
+        item => item.rarity === rarity
+      ) ?? TREASURES[0];
+    } else {
+      reward = randomItem(
+        FISH.filter(item => item.rarity === rarity)
+      );
     }
 
-    // 10% chance to find treasure.
-    if (rewardRoll < 0.15) {
-      const treasure = FISHING_TREASURES.find(
-        t => t.rarity === rarity
-      ) ?? FISHING_TREASURES[0];
+    const added = this.inventory.add(reward);
 
-      this.addXP(30);
-
-      return {
-        type: 'treasure',
-        item: treasure,
-      };
+    if (!added) {
+      this.state = "escaped";
+      return null;
     }
 
-    // Otherwise, catch a fish.
-    const fish = randomItem(
-      FISH.filter(f => f.rarity === rarity)
-    );
+    this.state = "caught";
+    this.totalCaught++;
 
-    this.addXP(fish.xp);
+    this.addXP(reward.fishingXP ?? 30);
 
-    return {
-      type: 'fish',
-      item: fish,
-    };
+    return cloneItem(reward);
   }
 
   private addXP(amount: number): void {
+    if (this.level >= 100) return;
+
     this.xp += amount;
 
     while (
@@ -1086,258 +1216,123 @@ export class FishingController {
       this.xp -= this.getRequiredXP();
       this.level++;
     }
+
+    if (this.level === 100) {
+      this.xp = 0;
+    }
   }
 
-  reset(): void {
-    this.state = 'idle';
+  cancel(): void {
+    this.state = "idle";
     this.biteAt = 0;
     this.biteExpiresAt = 0;
   }
 }
 
-// ================= FISH INVENTORY =================
+// ================= ITEM SEARCH =================
 
-export class FishInventory {
-  private inventory = new Map<string, number>();
+export function searchItems(
+  query: string,
+  type?: ItemType,
+  rarity?: Rarity
+): Item[] {
+  return ALL_ITEMS.filter(item =>
+    item.name.toLowerCase().includes(
+      query.toLowerCase()
+    ) &&
+    (!type || item.type === type) &&
+    (!rarity || item.rarity === rarity)
+  ).map(cloneItem);
+}
 
-  add(fish: Fish, quantity = 1): void {
-    if (!Number.isInteger(quantity) ||
-        quantity <= 0) return;
+// ================= STARTER INVENTORY =================
 
-    const current =
-      this.inventory.get(fish.id) ?? 0;
+export function createStarterInventory(): Inventory {
+  const inventory = new Inventory();
 
-    this.inventory.set(
-      fish.id,
-      current + quantity
-    );
+  const sword = inventory.add(getItem("weapon_0_0"));
+  const armor = inventory.add(getItem("armor_0_0"));
+  const rod = inventory.add(getItem("rod_0"));
+
+  if (sword) inventory.equip(sword, "weapon");
+  if (armor) inventory.equip(armor, "armor");
+  if (rod) inventory.equip(rod, "rod");
+
+  inventory.gold = 100;
+
+  return inventory;
+}
+
+// ================= SYSTEM INITIALIZATION =================
+
+export function createEquipmentSystem() {
+  const inventory = createStarterInventory();
+  const fishing = new FishingController(inventory);
+
+  return {
+    inventory,
+    fishing,
+    catalog: ALL_ITEMS
+  };
+}
+
+// ================= CATALOG VALIDATION =================
+
+export function validateCatalog(): void {
+  const ids = new Set(
+    ALL_ITEMS.map(item => item.id)
+  );
+
+  if (ids.size !== ALL_ITEMS.length) {
+    throw new Error("Duplicate item IDs");
   }
 
-  sell(fishId: string, quantity = 1): number {
-    if (!Number.isInteger(quantity) ||
-        quantity <= 0) return 0;
-
-    const fish = FISH.find(
-      f => f.id === fishId
-    );
-
-    const owned =
-      this.inventory.get(fishId) ?? 0;
-
-    if (!fish || owned < quantity) return 0;
-
-    if (owned === quantity) {
-      this.inventory.delete(fishId);
-    } else {
-      this.inventory.set(
-        fishId,
-        owned - quantity
-      );
-    }
-
-    return fish.price * quantity;
+  if (WEAPONS.length !== 120) {
+    throw new Error("Incorrect weapon count");
   }
 
-  getItems() {
-    return [...this.inventory.entries()].map(
-      ([id, quantity]) => ({
-        fish: FISH.find(f => f.id === id),
-        quantity,
-      })
-    );
+  if (ARMOR.length !== 60) {
+    throw new Error("Incorrect armor count");
+  }
+
+  if (RINGS.length !== 60) {
+    throw new Error("Incorrect ring count");
+  }
+
+  if (ALL_ITEMS.length !== 275) {
+    throw new Error("Incorrect total item count");
   }
 }
 
-<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>Pixel Dungeon</title>
-<style>
-html,body{margin:0;height:100%;overflow:hidden;background:#1d6fa5;touch-action:none;user-select:none;-webkit-user-select:none}
-canvas{width:100%;height:100%;display:block;image-rendering:pixelated}
-</style></head><body><canvas id="game"></canvas><script>
-/* DATA */
-const TYPES=['sword','axe','spear','hammer'];
-const PRE='Wooden Stone Copper Iron Bronze Steel Silver Jade Ruby Sapphire Emerald Frost Flame Storm Shadow Golden Crystal Ghost Dragon Phoenix Ocean Thunder Abyss Eclipse Celestial Titan Soul Infinity Cosmic Void'.split(' ');
-const WEAPONS=[];
-TYPES.forEach(type=>PRE.forEach((p,i)=>{
- const coins=i<24?Math.round(40*Math.pow(1.24,i)/10)*10:null;
- const gems=i<24?Math.max(1,Math.round(coins/120)):20+(i-24)*10;
- WEAPONS.push({id:WEAPONS.length,type,tier:i,name:p+' '+type[0].toUpperCase()+type.slice(1),color:'hsl('+i*12+',80%,65%)',coins,gems});
-}));
-const ARMORS=[
- {name:'Cloth Armor',color:'#c9ced6',coins:0,gems:0},
- {name:'Chain Armor',color:'#4aa8ff',coins:400,gems:4},
- {name:'Knight Armor',color:'#b56cff',coins:2500,gems:25},
- {name:'Dragon Armor',color:'#ffc738',coins:12000,gems:120}];
-ARMORS.forEach((a,i)=>a.id=i);
+validateCatalog();
 
-/* SAVE */
-const Save={coins:200,gems:5,ownW:{0:1},ownA:{0:1},eqW:0,eqA:0};
-try{Object.assign(Save,JSON.parse(localStorage.getItem('pdSave')||'{}'))}catch(e){}
-const persist=()=>{try{localStorage.setItem('pdSave',JSON.stringify(Save))}catch(e){}};
+/* =====================================================
+   CLAUDE INTEGRATION NOTES
 
-/* DRAW HELPERS */
-const cv=document.getElementById('game'),g=cv.getContext('2d');
-let W,H,T=0;
-const R=(x,y,w,h,c)=>{g.fillStyle=c;g.fillRect(Math.round(x),Math.round(y),w,h)};
-const O=(x,y,rx,ry,c)=>{g.fillStyle=c;g.beginPath();g.ellipse(x,y,rx,ry,0,0,7);g.fill()};
-const TX=(s,x,y,c,al)=>{g.fillStyle=c||'#fff';g.font='8px monospace';g.textAlign=al||'left';g.fillText(s,x,y);g.textAlign='left'};
-const coin=(x,y)=>{O(x,y,4,4,'#ffc738');R(x-1,y-2,2,4,'#b8860b')};
-const gem=(x,y)=>{R(x-3,y-2,6,4,'#ff7be5');R(x-1,y-4,2,8,'#ffb3f0')};
+   1. Connect this module to the existing InputManager
+      and CombatController.
 
-/* GRAPHICS */
-function water(){
- R(0,0,W,H,'#1d6fa5');
- for(let i=0;i<60;i++)R((i*97+T*8)%W,(i*53)%H+Math.sin(T*2+i)*2,7,1,'#7cc6e8');
-}
-function island(x,y,r,type){
- const top={forest:'#5cbf4a',desert:'#e8d07a',snow:'#dfeef5',void:'#6b5a7a'}[type];
- O(x,y+12,r+4+Math.sin(T*2),r*.77+4,'#bfe8ff');O(x,y+9,r,r*.77,'#7a5232');O(x,y,r,r*.77,top);
- for(let k=0;k<7;k++){
-  const px=x+Math.cos(k*2.4)*r*.7,py=y+Math.sin(k*2.4)*r*.5,s=Math.sin(T*2+k);
-  if(type==='forest'){R(px,py-6,2,7,'#5a3b22');R(px-4+s,py-13,10,8,'#2f7d46')}
-  else if(type==='desert'){R(px,py-10,3,11,'#3f8f4f');R(px-3,py-7,9,2,'#3f8f4f')}
-  else if(type==='snow'){R(px-4+s,py-6,10,4,'#3d6f6a');R(px-2+s,py-10,6,4,'#fff')}
-  else R(px,py-8+s*3,4,8,'#c77dff');
- }
-}
-function bridge(x1,y1,x2,y2){
- for(let i=0;i<=40;i++){const k=i/40;R(x1+(x2-x1)*k-4,y1+(y2-y1)*k-9,8,18,i%2?'#8a5a32':'#a06c3e')}
-}
-function weapon(x,y,ang,wp){
- g.save();g.translate(x,y);g.rotate(ang);
- R(3,-1,wp.type==='spear'?18:9,2,'#6b4526');
- if(wp.type==='sword'){R(8,-2,12,4,wp.color);R(7,-4,2,8,'#444')}
- if(wp.type==='axe')R(10,-7,5,9,wp.color);
- if(wp.type==='spear')R(21,-2,6,4,wp.color);
- if(wp.type==='hammer')R(11,-5,7,10,wp.color);
- if(wp.tier>=12)R(12+Math.sin(T*4+wp.tier)*5,-1,2,2,'#fff');
- g.restore();
-}
-function hero(x,y,anim,a,w){
- const c=ARMORS[a].color,wp=WEAPONS[w];
- const st=anim==='walk'?Math.sin(T*12)*2:0,b=anim==='idle'?Math.sin(T*3):0;
- O(x,y+8,7,3,'#0004');
- if(anim==='dash')for(let i=1;i<4;i++)R(x-4-i*7,y-8,8,14,'rgba(255,255,255,'+(.4-i*.1)+')');
- R(x-4,y+3+st,3,5,'#222');R(x+1,y+3-st,3,5,'#222');
- R(x-5,y-4+b,10,8,c);
- if(a>=2){R(x-7,y-5+b,3,4,c);R(x+4,y-5+b,3,4,c)}
- R(x-4,y-11+b,8,7,'#f0c49a');R(x-5,y-13+b,10,4,c);R(x+1,y-8+b,2,2,'#000');
- const tp=y-13+b;
- if(a===1)R(x-1,tp-4,3,4,'#e8434f');
- if(a===2){R(x-7,tp-3,2,5,'#fff');R(x+5,tp-3,2,5,'#fff')}
- if(a===3)for(const i of[-5,-1,3])R(x+i,tp-3,2,3,'#ffe34d');
- weapon(x,y+b,anim==='attack'?-1.6+((T*3)%1)*3:.6,wp);
- if(anim==='block')R(x+6,y-7,4,13,'#9fd8ff');
-}
-function enemy(x,y,warn){
- const b=Math.sin(T*6+x)*1.5;
- O(x,y+6,7,3,'#0004');R(x-6,y-7+b,12,12,warn?'#ff3b3b':'#8b3fd1');
- R(x-4,y-4+b,2,3,'#000');R(x+2,y-4+b,2,3,'#000');
- if(warn)R(x-1,y-19,3,7,'#fff');
-}
-const shopRect=()=>({x:W/2-18,y:H-52,w:36,h:36});
-function shopIcon(pressed){
- const r=shopRect(),x=r.x,y=r.y+(pressed?2:0);
- R(x-2,y-2,r.w+4,r.h+4,'#000');R(x,y,r.w,r.h,'#2b2f4a');R(x,y,r.w,2,'#5a6196');
- for(let i=0;i<6;i++)R(x+3+i*5,y+4,5,6,i%2?'#fff':'#e8434f');
- R(x+3,y+10,30,2,'#8f2430');R(x+4,y+22,28,8,'#a06c3e');R(x+4,y+22,28,2,'#c98d52');
- const b=Math.sin(T*4)*2;O(x+18,y+17+b,4,4,'#ffc738');R(x+17,y+15+b,2,4,'#b8860b');
- TX('SHOP',x+18,H-7,'#fff','center');
-}
+   2. Use inventory.getTotalStats() for equipment bonuses.
 
-/* SHOP LOGIC */
-const Shop={open:false,tab:'weapons',page:0,toast:'',toastT:0,hits:[]};
-let pops=[],taps=0;
-const hit=(x,y,w,h,fn)=>Shop.hits.push({x,y,w,h,fn});
-const say=m=>{Shop.toast=m;Shop.toastT=2};
-function earn(n,cur,x,y){
- Save[cur]+=n;persist();
- pops.push({s:'+'+n+(cur==='coins'?' coins':' gem'),x,y,life:1,c:cur==='coins'?'#ffc738':'#ff7be5'});
-}
-function buy(k,it,cur){
- const own=k==='w'?Save.ownW:Save.ownA,p=it[cur];
- if(p==null)return say('Not sold for '+cur);
- if(Save[cur]<p)return say('Not enough '+cur);
- Save[cur]-=p;own[it.id]=1;
- if(k==='w')Save.eqW=it.id;else Save.eqA=it.id;
- persist();say('Bought '+it.name);
-}
-function equip(k,id){if(k==='w')Save.eqW=id;else Save.eqA=id;persist()}
+   3. Connect fishing.cast() to the interact action
+      when the game detects a valid fishing location.
 
-/* SHOP DRAWING */
-function priceBtn(x,y,w,h,p,cur,fn){
- R(x,y,w,h,p==null?'#444':cur==='coins'?'#8a6a12':'#7a2a8a');
- if(p!=null&&Save[cur]<p)R(x,y,w,h,'rgba(0,0,0,.45)');
- (cur==='coins'?coin:gem)(x+8,y+h/2);
- TX(p==null?'--':p.toLocaleString('en-US'),x+15,y+h/2+3);
- if(p!=null)hit(x,y,w,h,fn);
-}
-function row(it,k,x,y,w,h){
- const own=(k==='w'?Save.ownW:Save.ownA)[it.id],eq=(k==='w'?Save.eqW:Save.eqA)===it.id;
- R(x,y,w,h,eq?'#3b4a2e':'#2d325a');
- if(k==='w')weapon(x+8,y+h/2+6,-.7,it);else hero(x+16,y+h/2+2,'idle',it.id,Save.eqW);
- TX(it.name,x+36,y+12);TX(k==='w'?'Tier '+(it.tier+1):'Armor',x+36,y+23,'#9aa3d6');
- const bw=58,bh=18,by=y+(h-bh)/2,bx=x+w-bw-4;
- if(own){
-  R(bx,by,bw,bh,eq?'#555':'#4caf50');TX(eq?'Equipped':'Equip',bx+bw/2,by+12,'#fff','center');
-  if(!eq)hit(bx,by,bw,bh,()=>equip(k,it.id));
- }else{
-  priceBtn(bx,by,bw,bh,it.gems,'gems',()=>buy(k,it,'gems'));
-  priceBtn(bx-bw-4,by,bw,bh,it.coins,'coins',()=>buy(k,it,'coins'));
- }
-}
-function drawShop(){
- const px=16,py=14,pw=W-32,ph=H-84;
- R(px-2,py-2,pw+4,ph+4,'#000');R(px,py,pw,ph,'#232743');R(px,py,pw,2,'#5a6196');
- [['weapons','Weapons',px+8],['armor','Armor',px+70]].forEach(([id,lb,tx])=>{
-  const on=Shop.tab===id;
-  R(tx,py+8,56,14,on?'#ffc738':'#3a4070');TX(lb,tx+28,py+18,on?'#000':'#fff','center');
-  hit(tx,py+8,56,14,()=>{Shop.tab=id;Shop.page=0});
- });
- R(px+pw-22,py+8,14,14,'#e8434f');TX('X',px+pw-15,py+18,'#fff','center');
- hit(px+pw-22,py+8,14,14,()=>{Shop.open=false});
- const k=Shop.tab==='weapons'?'w':'a',list=k==='w'?WEAPONS:ARMORS;
- const rh=34,per=Math.max(1,Math.floor((ph-50)/rh)),pages=Math.ceil(list.length/per);
- Shop.page=Math.min(Shop.page,pages-1);
- list.slice(Shop.page*per,Shop.page*per+per).forEach((it,i)=>row(it,k,px+8,py+28+i*rh,pw-16,rh-4));
- const by=py+ph-18;
- R(px+8,by,16,14,'#3a4070');TX('<',px+16,by+10,'#fff','center');
- hit(px+8,by,16,14,()=>{Shop.page=Math.max(0,Shop.page-1)});
- TX((Shop.page+1)+' / '+pages,px+pw/2,by+10,'#fff','center');
- R(px+pw-24,by,16,14,'#3a4070');TX('>',px+pw-16,by+10,'#fff','center');
- hit(px+pw-24,by,16,14,()=>{Shop.page=Math.min(pages-1,Shop.page+1)});
- hit(px,py,pw,ph,()=>{});
-}
+   4. Call fishing.update() in the game update loop.
 
-/* MAIN LOOP */
-function frame(ms){
- const t=ms/1000,dt=Math.min(.05,t-T);T=t;Shop.hits=[];
- Shop.toastT=Math.max(0,Shop.toastT-dt);
- water();
- const y=Math.round(H/2-24);
- bridge(60,y,420,y);
- ['forest','desert','snow','void'].forEach((n,i)=>island(60+i*120,y,48,n));
- hero(60,y,['idle','walk','attack','block','dash'][Math.floor(T/1.5)%5],Save.eqA,Save.eqW);
- enemy(180,y+6,Math.sin(T*3)>0);enemy(300,y+6,false);
- coin(14,H-30);TX(Save.coins.toLocaleString('en-US'),22,H-27);
- gem(14,H-16);TX(Save.gems.toLocaleString('en-US'),22,H-13);
- const s=shopRect();shopIcon(Shop.open);hit(s.x,s.y,s.w,s.h,()=>{Shop.open=!Shop.open});
- if(Shop.open)drawShop();
- if(Shop.toastT>0){R(W/2-70,H-68,140,11,'#000');TX(Shop.toast,W/2,H-60,'#fff','center')}
- pops.forEach(p=>{p.life-=dt;TX(p.s,p.x,p.y-(1-p.life)*20,p.c,'center')});
- pops=pops.filter(p=>p.life>0);
- requestAnimationFrame(frame);
-}
-function size(){W=cv.width=480;H=cv.height=Math.max(200,Math.round(480*innerHeight/innerWidth))}
-addEventListener('resize',size);size();
+   5. Use fishing.reel() when the interact action
+      is pressed during a fishing bite.
 
-cv.addEventListener('pointerdown',e=>{
- const r=cv.getBoundingClientRect(),x=(e.clientX-r.left)*W/r.width,y=(e.clientY-r.top)*H/r.height;
- for(const h of Shop.hits)if(x>=h.x&&x<=h.x+h.w&&y>=h.y&&y<=h.y+h.h){h.fn();return}
- // TEST ONLY: free coins on tap. Delete this line for the real game.
- taps++;if(taps%10===0)earn(1,'gems',x,y);else earn(25,'coins',x,y);
-});
-requestAnimationFrame(frame);
-</script></body></html>
+   6. Connect dungeon rewards to generateDungeonLoot().
+
+   7. Add inventory, shop and equipment interfaces.
+
+   8. Add persistent save/load functionality.
+
+   9. Characters, maps, models and animations are
+      handled separately by Claude.
+
+   Initial item names, stats and economy values are
+   provisional and require gameplay balancing.
+
+   This module has not been compiled or deployed.
+   ===================================================== */
